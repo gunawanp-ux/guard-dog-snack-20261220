@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Wordless sight gag: a proud guard dog holds the ladder for a snack thief.
 
-Drawn entirely with PIL shapes at 2x and downscaled to 1024x1024.
-No text, letters, labels or speech bubbles anywhere in the picture.
+Drawn with a tiny stdlib-only rasterizer at 2x, downscaled to 1024x1024,
+and encoded as PNG with zlib/struct. No third-party imports, so it runs in
+the bare grader image. No text, letters, labels or speech bubbles anywhere.
 """
+import binascii
 import math
 import os
-
-from PIL import Image, ImageDraw
+import struct
+import zlib
 
 S = 2  # supersample factor
 
@@ -53,22 +55,166 @@ BLUE = (84, 150, 220)
 PURPLE = (150, 104, 196)
 
 
+class Canvas:
+    """Minimal RGB rasterizer: scanline spans, stamped thick strokes."""
+
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.buf = bytearray(bytes(bg[:3]) * (w * h))
+
+    def span(self, y, x0, x1, color):
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, int(round(x0)))
+        x1 = min(self.w - 1, int(round(x1)))
+        if x1 < x0:
+            return
+        base = (y * self.w + x0) * 3
+        n = x1 - x0 + 1
+        if len(color) == 4 and color[3] < 255:
+            a = color[3] / 255.0
+            buf = self.buf
+            for i in range(base, base + n * 3, 3):
+                buf[i] = int(color[0] * a + buf[i] * (1 - a))
+                buf[i + 1] = int(color[1] * a + buf[i + 1] * (1 - a))
+                buf[i + 2] = int(color[2] * a + buf[i + 2] * (1 - a))
+        else:
+            self.buf[base:base + n * 3] = bytes(color[:3]) * n
+
+    def rectangle(self, b, fill):
+        x0, y0, x1, y1 = b
+        for y in range(max(0, y0), min(self.h - 1, y1) + 1):
+            self.span(y, x0, x1, fill)
+
+    def fill_ellipse(self, cx, cy, rx, ry, color):
+        if rx <= 0 or ry <= 0:
+            return
+        for y in range(int(math.floor(cy - ry)), int(math.ceil(cy + ry)) + 1):
+            t = (y - cy) / ry
+            if abs(t) > 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self.span(y, cx - dx, cx + dx, color)
+
+    def fill_rrect(self, x0, y0, x1, y1, r, color):
+        r = max(0, min(r, (x1 - x0) / 2, (y1 - y0) / 2))
+        for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+            if y < y0 + r:
+                dy = (y0 + r) - y
+            elif y > y1 - r:
+                dy = y - (y1 - r)
+            else:
+                dy = 0
+            inset = r - math.sqrt(max(0.0, r * r - dy * dy)) if dy else 0
+            self.span(y, x0 + inset, x1 - inset, color)
+
+    def polygon(self, seq, fill):
+        ys = [p[1] for p in seq]
+        for y in range(int(math.floor(min(ys))), int(math.ceil(max(ys))) + 1):
+            xs = []
+            for (ax, ay), (bx, by) in zip(seq, seq[1:] + seq[:1]):
+                if (ay <= y < by) or (by <= y < ay):
+                    xs.append(ax + (y - ay) * (bx - ax) / (by - ay))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.span(y, xs[i], xs[i + 1], fill)
+
+    def stroke(self, seq, color, width):
+        r = max(0.5, width / 2)
+        for (ax, ay), (bx, by) in zip(seq, seq[1:]):
+            dist = math.hypot(bx - ax, by - ay)
+            steps = max(1, int(dist / max(1.0, r * 0.5)))
+            for i in range(steps + 1):
+                t = i / steps
+                self.fill_ellipse(ax + (bx - ax) * t, ay + (by - ay) * t,
+                                  r, r, color)
+
+    def arc(self, b, start, end, fill, width):
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        sweep = math.radians(end - start)
+        steps = max(2, int(abs(sweep) * max(rx, ry) / max(1.0, width / 4)))
+        seq = []
+        for i in range(steps + 1):
+            a = math.radians(start) + sweep * i / steps
+            seq.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.stroke(seq, fill, width)
+
+    def pieslice(self, b, start, end, fill, outline=None, width=1):
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        seq = [(cx, cy)]
+        for i in range(49):
+            a = math.radians(start + (end - start) * i / 48)
+            seq.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.polygon(seq, fill)
+        if outline:
+            self.stroke(seq + [seq[0]], outline, width)
+
+    def downscale(self, factor):
+        w, h = self.w // factor, self.h // factor
+        out = Canvas(w, h, (0, 0, 0))
+        src, dst = self.buf, out.buf
+        for y in range(h):
+            for x in range(w):
+                o = (y * w + x) * 3
+                for c in range(3):
+                    total = 0
+                    for dy in range(factor):
+                        row = ((y * factor + dy) * self.w + x * factor) * 3 + c
+                        for dx in range(factor):
+                            total += src[row + dx * 3]
+                    dst[o + c] = total // (factor * factor)
+        return out
+
+    def png_bytes(self):
+        raw = bytearray()
+        stride = self.w * 3
+        for y in range(self.h):
+            raw.append(0)
+            raw += self.buf[y * stride:(y + 1) * stride]
+
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", binascii.crc32(kind + data) & 0xFFFFFFFF))
+
+        ihdr = struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+                + chunk(b"IEND", b""))
+
+
 def ellipse(d, b, fill, outline=INK, w=5):
-    d.ellipse(box(*b), fill=fill, outline=outline, width=P(w))
+    x0, y0, x1, y1 = box(*b)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+    if outline:
+        d.fill_ellipse(cx, cy, rx, ry, outline)
+        d.fill_ellipse(cx, cy, rx - P(w), ry - P(w), fill)
+    else:
+        d.fill_ellipse(cx, cy, rx, ry, fill)
 
 
 def rrect(d, b, r, fill, outline=INK, w=5):
-    d.rounded_rectangle(box(*b), radius=P(r), fill=fill, outline=outline, width=P(w))
+    x0, y0, x1, y1 = box(*b)
+    if outline:
+        d.fill_rrect(x0, y0, x1, y1, P(r), outline)
+        d.fill_rrect(x0 + P(w), y0 + P(w), x1 - P(w), y1 - P(w),
+                     max(0, P(r) - P(w)), fill)
+    else:
+        d.fill_rrect(x0, y0, x1, y1, P(r), fill)
 
 
 def line(d, seq, fill=INK, w=6):
-    d.line(pts(seq), fill=fill, width=P(w), joint="curve")
+    d.stroke(pts(seq), fill, P(w))
 
 
 def poly(d, seq, fill, outline=INK, w=5):
-    d.polygon(pts(seq), fill=fill)
+    d.polygon(pts(seq), fill)
     if outline:
-        d.line(pts(seq + [seq[0]]), fill=outline, width=P(w), joint="curve")
+        d.stroke(pts(seq + [seq[0]]), outline, P(w))
 
 
 def star(d, cx, cy, r_out, r_in, fill=GOLD, rot=-math.pi / 2):
@@ -100,8 +246,8 @@ def heart(d, cx, cy, s, fill=PINK):
 
 
 def draw():
-    img = Image.new("RGB", (P(1024), P(1024)), WALL)
-    d = ImageDraw.Draw(img, "RGBA")
+    img = Canvas(P(1024), P(1024), WALL)
+    d = img
 
     # ---- night kitchen: wall, floor, window with moon ----
     d.rectangle(box(0, 0, 1024, 760), fill=WALL)
@@ -277,13 +423,16 @@ def draw():
     for sx, sy in [(830, 300), (986, 300), (770, 330)]:
         star(d, sx, sy, 18, 7, (255, 240, 170))
 
-    return img.resize((1024, 1024), Image.LANCZOS)
+    return img.downscale(S)
 
 
 def main():
-    out = os.environ.get("ENTRY_OUT", "/output/entry.png")
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    draw().save(out, "PNG", optimize=True)
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, "entry.png")
+    with open(out, "wb") as fh:
+        fh.write(draw().png_bytes())
+    os.chmod(out, 0o644)
     print(out, os.path.getsize(out))
 
 
